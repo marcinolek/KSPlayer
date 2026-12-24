@@ -114,6 +114,15 @@ public class AudioEnginePlayer: AudioOutput {
     private var currentRenderReadOffset = UInt32(0)
     private var outputLatency = TimeInterval(0)
     public weak var renderSource: OutputRenderSourceDelegate?
+    // LemmePlay: the engine outlives this object for a moment (see deinit), and its render
+    // notify with it. The notify is given this box instead of the object itself: the box
+    // holds the object weakly and is kept until the engine has stopped, so a callback that
+    // arrives late finds nothing to call rather than memory that was let go.
+    private final class RenderNotifyTarget {
+        weak var player: AudioEnginePlayer?
+    }
+
+    private let renderNotifyTarget = RenderNotifyTarget()
     private var currentRender: AudioFrame? {
         didSet {
             if currentRender == nil {
@@ -151,6 +160,7 @@ public class AudioEnginePlayer: AudioOutput {
 
     public required init() {
         engine.attach(timePitch)
+        renderNotifyTarget.player = self
         if let audioUnit = engine.outputNode.audioUnit {
             addRenderNotify(audioUnit: audioUnit)
         }
@@ -166,9 +176,11 @@ public class AudioEnginePlayer: AudioOutput {
     // and let go off the main thread instead, and nothing waits for it. Not on a queue of its
     // own: one stop that never returns must not hold up the next.
     deinit {
-        let engine = engine
+        let engine = engine, target = renderNotifyTarget
         DispatchQueue.global(qos: .utility).async {
             engine.stop()
+            // Until here the engine may still have called back: what it calls goes last.
+            withExtendedLifetime(target) {}
         }
     }
 
@@ -248,14 +260,15 @@ public class AudioEnginePlayer: AudioOutput {
 
     private func addRenderNotify(audioUnit: AudioUnit) {
         AudioUnitAddRenderNotify(audioUnit, { refCon, ioActionFlags, inTimeStamp, _, _, _ in
-            let `self` = Unmanaged<AudioEnginePlayer>.fromOpaque(refCon).takeUnretainedValue()
+            let target = Unmanaged<RenderNotifyTarget>.fromOpaque(refCon).takeUnretainedValue()
+            guard let player = target.player else { return noErr }
             autoreleasepool {
                 if ioActionFlags.pointee.contains(.unitRenderAction_PostRender) {
-                    self.audioPlayerDidRenderSample(sampleTimestamp: inTimeStamp.pointee)
+                    player.audioPlayerDidRenderSample(sampleTimestamp: inTimeStamp.pointee)
                 }
             }
             return noErr
-        }, Unmanaged.passUnretained(self).toOpaque())
+        }, Unmanaged.passUnretained(renderNotifyTarget).toOpaque())
     }
 
 //    private func addRenderCallback(audioUnit: AudioUnit, streamDescription: UnsafePointer<AudioStreamBasicDescription>) {
