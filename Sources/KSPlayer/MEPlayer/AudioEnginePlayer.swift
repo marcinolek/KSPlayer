@@ -200,11 +200,21 @@ public class AudioEnginePlayer: AudioOutput {
         let isRunning = engine.isRunning
         engine.stop()
         engine.reset()
-        sourceNode = AVAudioSourceNode(format: audioFormat) { [weak self] _, timestamp, frameCount, audioBufferList in
+        sourceNode = AVAudioSourceNode(format: audioFormat) { [weak self] isSilence, timestamp, frameCount, audioBufferList in
             if timestamp.pointee.mSampleTime == 0 {
                 return noErr
             }
-            self?.audioPlayerShouldInputData(ioData: UnsafeMutableAudioBufferListPointer(audioBufferList), numberOfFrames: frameCount)
+            guard let self else {
+                // LemmePlay: the engine outlives this object for a moment (see deinit). What it
+                // plays then is silence: left alone, its buffers still hold the last sound,
+                // which would go on repeating until the engine has stopped.
+                for buffer in UnsafeMutableAudioBufferListPointer(audioBufferList) {
+                    if let data = buffer.mData { memset(data, 0, Int(buffer.mDataByteSize)) }
+                }
+                isSilence.pointee = true
+                return noErr
+            }
+            self.audioPlayerShouldInputData(ioData: UnsafeMutableAudioBufferListPointer(audioBufferList), numberOfFrames: frameCount)
             return noErr
         }
         guard let sourceNode else {
