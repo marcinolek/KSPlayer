@@ -159,6 +159,19 @@ public class AudioEnginePlayer: AudioOutput {
         #endif
     }
 
+    // LemmePlay: an engine that is let go stops itself, and stopping waits on its audio unit.
+    // While the output is being reconfigured (the route or the channel count changed) that wait
+    // can last many seconds, and this object is let go on the main thread, with the player's
+    // view: on an Apple TV the app hung there until the system ended it. The engine is stopped
+    // and let go off the main thread instead, and nothing waits for it. Not on a queue of its
+    // own: one stop that never returns must not hold up the next.
+    deinit {
+        let engine = engine
+        DispatchQueue.global(qos: .utility).async {
+            engine.stop()
+        }
+    }
+
     public func prepare(audioFormat: AVAudioFormat) {
         if sourceNodeAudioFormat == audioFormat {
             return
