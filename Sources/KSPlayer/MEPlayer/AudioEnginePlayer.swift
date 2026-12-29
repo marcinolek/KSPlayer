@@ -276,6 +276,19 @@ public class AudioEnginePlayer: AudioOutput {
 
     public func flush() {
         currentRender = nil
+        // LemmePlay: what the engine still holds goes too. Paused between two streams, it kept
+        // the last moment of the one before, and the next one's start began with it: a
+        // channel's sound for an instant under a film. A paused engine is stopped, which
+        // leaves nothing; one that runs (a seek) has its nodes cleared, which leaves a trace.
+        engineQueue.async { [engine] in
+            if engine.isRunning {
+                engine.reset()
+            } else {
+                engine.stop()
+                engine.reset()
+                engine.prepare()
+            }
+        }
         #if !os(macOS)
         // 这个要在主线程执行，如果在音频的线程，那就会有中断杂音
         outputLatency = AVAudioSession.sharedInstance().outputLatency
