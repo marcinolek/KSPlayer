@@ -158,8 +158,17 @@ public class AudioEnginePlayer: AudioOutput {
         }
     }
 
+    // LemmePlay: starting, pausing and rebuilding the engine wait on the audio system: 130 to
+    // 470 ms to start it, as measured on a Mac, and far longer while the output is being
+    // reconfigured. They are asked for on the main thread, where every start froze the
+    // interface as a stream began. They are done on this queue instead, in the order they
+    // were asked for. A queue for each engine: a call that never returns holds up no other's.
+    private let engineQueue = DispatchQueue(label: "ksplayer.AudioEnginePlayer.engine", qos: .userInitiated)
+
     public required init() {
         engine.attach(timePitch)
+        // Made here, by the thread that sets the volume and the mute: after this it is only read.
+        _ = engine.mainMixerNode
         renderNotifyTarget.player = self
         if let audioUnit = engine.outputNode.audioUnit {
             addRenderNotify(audioUnit: audioUnit)
@@ -173,11 +182,12 @@ public class AudioEnginePlayer: AudioOutput {
     // While the output is being reconfigured (the route or the channel count changed) that wait
     // can last many seconds, and this object is let go on the main thread, with the player's
     // view: on an Apple TV the app hung there until the system ended it. The engine is stopped
-    // and let go off the main thread instead, and nothing waits for it. Not on a queue of its
-    // own: one stop that never returns must not hold up the next.
+    // and let go off the main thread instead, and nothing waits for it. On the engine's own
+    // queue, after whatever was asked of it before: a start still waiting there must not come
+    // after the stop.
     deinit {
         let engine = engine, target = renderNotifyTarget
-        DispatchQueue.global(qos: .utility).async {
+        engineQueue.async {
             engine.stop()
             // Until here the engine may still have called back: what it calls goes last.
             withExtendedLifetime(target) {}
@@ -197,10 +207,7 @@ public class AudioEnginePlayer: AudioOutput {
         if let channelLayout = audioFormat.channelLayout {
             KSLog("[audio] outputFormat channelLayout \(channelLayout.channelDescriptions)")
         }
-        let isRunning = engine.isRunning
-        engine.stop()
-        engine.reset()
-        sourceNode = AVAudioSourceNode(format: audioFormat) { [weak self] isSilence, timestamp, frameCount, audioBufferList in
+        let sourceNode = AVAudioSourceNode(format: audioFormat) { [weak self] isSilence, timestamp, frameCount, audioBufferList in
             if timestamp.pointee.mSampleTime == 0 {
                 return noErr
             }
@@ -217,25 +224,28 @@ public class AudioEnginePlayer: AudioOutput {
             self.audioPlayerShouldInputData(ioData: UnsafeMutableAudioBufferListPointer(audioBufferList), numberOfFrames: frameCount)
             return noErr
         }
-        guard let sourceNode else {
-            return
-        }
+        self.sourceNode = sourceNode
         KSLog("[audio] new sourceNode inputFormat: \(sourceNode.inputFormat(forBus: 0))")
         sampleSize = audioFormat.sampleSize
-        engine.attach(sourceNode)
         var nodes: [AVAudioNode] = [sourceNode]
         nodes.append(contentsOf: audioNodes())
         if audioFormat.channelCount > 2 {
             nodes.append(engine.outputNode)
         }
-        // 一定要传入format，这样多音轨音响才不会有问题。
-        engine.connect(nodes: nodes, format: audioFormat)
-        engine.prepare()
-        if isRunning {
-            try? engine.start()
-            // 从多声道切换到2声道马上调用start会不生效。需要异步主线程才可以
-            DispatchQueue.main.async { [weak self] in
-                self?.play()
+        engineQueue.async { [weak self, engine] in
+            let isRunning = engine.isRunning
+            engine.stop()
+            engine.reset()
+            engine.attach(sourceNode)
+            // 一定要传入format，这样多音轨音响才不会有问题。
+            engine.connect(nodes: nodes, format: audioFormat)
+            engine.prepare()
+            if isRunning {
+                try? engine.start()
+                // 从多声道切换到2声道马上调用start会不生效。需要异步主线程才可以
+                DispatchQueue.main.async {
+                    self?.play()
+                }
             }
         }
     }
@@ -245,18 +255,22 @@ public class AudioEnginePlayer: AudioOutput {
     }
 
     public func play() {
-        if !engine.isRunning {
-            do {
-                try engine.start()
-            } catch {
-                KSLog(error)
+        engineQueue.async { [engine] in
+            if !engine.isRunning {
+                do {
+                    try engine.start()
+                } catch {
+                    KSLog(error)
+                }
             }
         }
     }
 
     public func pause() {
-        if engine.isRunning {
-            engine.pause()
+        engineQueue.async { [engine] in
+            if engine.isRunning {
+                engine.pause()
+            }
         }
     }
 
