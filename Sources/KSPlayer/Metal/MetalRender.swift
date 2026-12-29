@@ -75,7 +75,11 @@ class MetalRender {
         return buffer
     }()
 
-    func clear(drawable: MTLDrawable) {
+    func clear(drawable: CAMetalDrawable) {
+        // The drawable that is presented is the one cleared. Without this the pass cleared the
+        // texture of the frame drawn last and presented another, untouched, with an older
+        // frame still on it: the picture stayed.
+        renderPassDescriptor.colorAttachments[0].texture = drawable.texture
         renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         renderPassDescriptor.colorAttachments[0].loadAction = .clear
         guard let commandBuffer = commandQueue?.makeCommandBuffer(),
