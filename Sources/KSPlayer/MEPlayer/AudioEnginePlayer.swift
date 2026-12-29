@@ -164,6 +164,14 @@ public class AudioEnginePlayer: AudioOutput {
     // interface as a stream began. They are done on this queue instead, in the order they
     // were asked for. A queue for each engine: a call that never returns holds up no other's.
     private let engineQueue = DispatchQueue(label: "ksplayer.AudioEnginePlayer.engine", qos: .userInitiated)
+    // LemmePlay: what was asked for last, play or pause. The queue's work reads it when it
+    // runs, so a start that arrives late (after a rebuild) doesn't undo a pause asked for since.
+    private let wishLock = NSLock()
+    private var wishesToRun = false
+    private var wantsToRun: Bool {
+        get { wishLock.lock(); defer { wishLock.unlock() }; return wishesToRun }
+        set { wishLock.lock(); wishesToRun = newValue; wishLock.unlock() }
+    }
 
     public required init() {
         engine.attach(timePitch)
@@ -240,11 +248,12 @@ public class AudioEnginePlayer: AudioOutput {
             // 一定要传入format，这样多音轨音响才不会有问题。
             engine.connect(nodes: nodes, format: audioFormat)
             engine.prepare()
-            if isRunning {
+            // Not when a pause was asked for while this ran.
+            if isRunning, self?.wantsToRun == true {
                 try? engine.start()
                 // 从多声道切换到2声道马上调用start会不生效。需要异步主线程才可以
                 DispatchQueue.main.async {
-                    self?.play()
+                    self?.startIfWanted()
                 }
             }
         }
@@ -255,22 +264,27 @@ public class AudioEnginePlayer: AudioOutput {
     }
 
     public func play() {
-        engineQueue.async { [engine] in
-            if !engine.isRunning {
-                do {
-                    try engine.start()
-                } catch {
-                    KSLog(error)
-                }
+        wantsToRun = true
+        startIfWanted()
+    }
+
+    private func startIfWanted() {
+        engineQueue.async { [weak self, engine] in
+            guard self?.wantsToRun == true, !engine.isRunning else { return }
+            do {
+                try engine.start()
+            } catch {
+                KSLog(error)
             }
         }
     }
 
     public func pause() {
-        engineQueue.async { [engine] in
-            if engine.isRunning {
-                engine.pause()
-            }
+        wantsToRun = false
+        engineQueue.async { [weak self, engine] in
+            // Not when play was asked for again since.
+            guard self?.wantsToRun != true, engine.isRunning else { return }
+            engine.pause()
         }
     }
 
@@ -280,13 +294,17 @@ public class AudioEnginePlayer: AudioOutput {
         // the last moment of the one before, and the next one's start began with it: a
         // channel's sound for an instant under a film. A paused engine is stopped, which
         // leaves nothing; one that runs (a seek) has its nodes cleared, which leaves a trace.
-        engineQueue.async { [engine] in
+        engineQueue.async { [weak self, engine] in
             if engine.isRunning {
                 engine.reset()
             } else {
                 engine.stop()
                 engine.reset()
                 engine.prepare()
+                // The pause before this is made on this queue, after the line above this
+                // block: until it was, the engine could still fetch a frame of the stream
+                // that is gone and keep it. It is quiet now, and the frame goes.
+                self?.currentRender = nil
             }
         }
         #if !os(macOS)
