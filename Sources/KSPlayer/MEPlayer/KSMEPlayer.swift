@@ -194,15 +194,18 @@ extension KSMEPlayer: MEPlayerDelegate {
     func sourceDidOpened() {
         isReadyToPlay = true
         options.readyTime = CACurrentMediaTime()
-        let vidoeTracks = tracks(mediaType: .video)
-        if vidoeTracks.isEmpty {
-            videoOutput = nil
-        }
+        // A stream with no picture keeps the picture's view, emptied. The view was handed to
+        // whatever shows it when the player was made: let go of here, it left the screen, and
+        // the one made for the next stream was put nowhere, so every stream after a radio
+        // channel had sound and no picture.
+        let hasNoPicture = tracks(mediaType: .video).isEmpty
         let audioDescriptor = tracks(mediaType: .audio).first { $0.isEnabled }.flatMap {
             $0 as? FFmpegAssetTrack
         }?.audioDescriptor
         runOnMainThread { [weak self] in
             guard let self else { return }
+            // What the stream before left on it goes.
+            if hasNoPicture { videoOutput?.flush() }
             if let audioDescriptor {
                 KSLog("[audio] audio type: \(audioOutput) prepare audioFormat )")
                 audioOutput.prepare(audioFormat: audioDescriptor.audioFormat)
