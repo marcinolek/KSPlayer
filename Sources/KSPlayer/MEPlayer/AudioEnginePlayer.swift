@@ -168,6 +168,16 @@ public class AudioEnginePlayer: AudioOutput {
     // runs, so a start that arrives late (after a rebuild) doesn't undo a pause asked for since.
     private let wishLock = NSLock()
     private var wishesToRun = false
+    // LemmePlay: counts the flushes. A frame the engine was fetching while one happened is the
+    // gone stream's whenever it arrives, with the engine paused, stopped or running on: it is
+    // dropped where it arrives.
+    private var flushCount = 0
+    private var flushes: Int { wishLock.lock(); defer { wishLock.unlock() }; return flushCount }
+    // LemmePlay: the format the engine was last asked to be built for, for the main thread.
+    // What the engine's callback goes by changes on the engine's queue, once the node of the
+    // format before is quiet: changed at once, that node went on taking frames of the new
+    // format as its own until the rebuild reached it.
+    private var requestedAudioFormat: AVAudioFormat?
     private var wantsToRun: Bool {
         get { wishLock.lock(); defer { wishLock.unlock() }; return wishesToRun }
         set { wishLock.lock(); wishesToRun = newValue; wishLock.unlock() }
@@ -203,10 +213,10 @@ public class AudioEnginePlayer: AudioOutput {
     }
 
     public func prepare(audioFormat: AVAudioFormat) {
-        if sourceNodeAudioFormat == audioFormat {
+        if requestedAudioFormat == audioFormat {
             return
         }
-        sourceNodeAudioFormat = audioFormat
+        requestedAudioFormat = audioFormat
         #if !os(macOS)
         try? AVAudioSession.sharedInstance().setPreferredOutputNumberOfChannels(Int(audioFormat.channelCount))
         KSLog("[audio] set preferredOutputNumberOfChannels: \(audioFormat.channelCount)")
@@ -234,7 +244,7 @@ public class AudioEnginePlayer: AudioOutput {
         }
         self.sourceNode = sourceNode
         KSLog("[audio] new sourceNode inputFormat: \(sourceNode.inputFormat(forBus: 0))")
-        sampleSize = audioFormat.sampleSize
+        let sampleSize = audioFormat.sampleSize
         var nodes: [AVAudioNode] = [sourceNode]
         nodes.append(contentsOf: audioNodes())
         if audioFormat.channelCount > 2 {
@@ -244,6 +254,9 @@ public class AudioEnginePlayer: AudioOutput {
             let isRunning = engine.isRunning
             engine.stop()
             engine.reset()
+            // The node before is quiet: from here on the callback is the new node's.
+            self?.sourceNodeAudioFormat = audioFormat
+            self?.sampleSize = sampleSize
             engine.attach(sourceNode)
             // 一定要传入format，这样多音轨音响才不会有问题。
             engine.connect(nodes: nodes, format: audioFormat)
@@ -289,6 +302,9 @@ public class AudioEnginePlayer: AudioOutput {
     }
 
     public func flush() {
+        wishLock.lock()
+        flushCount += 1
+        wishLock.unlock()
         currentRender = nil
         // LemmePlay: what the engine still holds goes too. Paused between two streams, it kept
         // the last moment of the one before, and the next one's start began with it: a
@@ -351,7 +367,10 @@ public class AudioEnginePlayer: AudioOutput {
         var numberOfSamples = numberOfFrames
         while numberOfSamples > 0 {
             if currentRender == nil {
-                currentRender = renderSource?.getAudioOutputRender()
+                let flushes = flushes
+                let fetched = renderSource?.getAudioOutputRender()
+                // A flush while it was fetched: it is the stream's that is gone.
+                currentRender = flushes == self.flushes ? fetched : nil
             }
             guard let currentRender else {
                 break
