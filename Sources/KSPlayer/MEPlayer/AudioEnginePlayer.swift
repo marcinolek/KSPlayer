@@ -188,9 +188,7 @@ public class AudioEnginePlayer: AudioOutput {
         // Made here, by the thread that sets the volume and the mute: after this it is only read.
         _ = engine.mainMixerNode
         renderNotifyTarget.player = self
-        if let audioUnit = engine.outputNode.audioUnit {
-            addRenderNotify(audioUnit: audioUnit)
-        }
+        attachRenderNotify()
         #if !os(macOS)
         outputLatency = AVAudioSession.sharedInstance().outputLatency
         #endif
@@ -261,6 +259,7 @@ public class AudioEnginePlayer: AudioOutput {
             // 一定要传入format，这样多音轨音响才不会有问题。
             engine.connect(nodes: nodes, format: audioFormat)
             engine.prepare()
+            self?.attachRenderNotify()
             // Not when a pause was asked for while this ran.
             if isRunning, self?.wantsToRun == true {
                 try? engine.start()
@@ -329,17 +328,34 @@ public class AudioEnginePlayer: AudioOutput {
         #endif
     }
 
-    private func addRenderNotify(audioUnit: AudioUnit) {
-        AudioUnitAddRenderNotify(audioUnit, { refCon, ioActionFlags, inTimeStamp, _, _, _ in
-            let target = Unmanaged<RenderNotifyTarget>.fromOpaque(refCon).takeUnretainedValue()
-            guard let player = target.player else { return noErr }
-            autoreleasepool {
-                if ioActionFlags.pointee.contains(.unitRenderAction_PostRender) {
-                    player.audioPlayerDidRenderSample(sampleTimestamp: inTimeStamp.pointee)
-                }
+    // LemmePlay: the output unit the notify is on. The notify is what tells the player how
+    // far the sound has got, which is the clock the picture and the shown time go by. The
+    // engine's output unit is not the same one for the engine's life: built again for another
+    // number of output channels it can be another unit, which the notify put on the first
+    // one never hears from. So it is put on the unit the engine has each time the engine is
+    // built, and taken off the one before.
+    private var notifiedUnit: AudioUnit?
+
+    private func attachRenderNotify() {
+        guard let audioUnit = engine.outputNode.audioUnit else { return }
+        let target = Unmanaged.passUnretained(renderNotifyTarget).toOpaque()
+        if let notifiedUnit {
+            if notifiedUnit != audioUnit { KSLog("[audio] the engine has another output unit: its render notify moves to it") }
+            AudioUnitRemoveRenderNotify(notifiedUnit, Self.renderNotify, target)
+        }
+        AudioUnitAddRenderNotify(audioUnit, Self.renderNotify, target)
+        notifiedUnit = audioUnit
+    }
+
+    private static let renderNotify: AURenderCallback = { refCon, ioActionFlags, inTimeStamp, _, _, _ in
+        let target = Unmanaged<RenderNotifyTarget>.fromOpaque(refCon).takeUnretainedValue()
+        guard let player = target.player else { return noErr }
+        autoreleasepool {
+            if ioActionFlags.pointee.contains(.unitRenderAction_PostRender) {
+                player.audioPlayerDidRenderSample(sampleTimestamp: inTimeStamp.pointee)
             }
-            return noErr
-        }, Unmanaged.passUnretained(renderNotifyTarget).toOpaque())
+        }
+        return noErr
     }
 
 //    private func addRenderCallback(audioUnit: AudioUnit, streamDescription: UnsafePointer<AudioStreamBasicDescription>) {
