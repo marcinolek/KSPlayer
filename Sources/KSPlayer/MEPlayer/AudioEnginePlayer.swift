@@ -188,11 +188,13 @@ public class AudioEnginePlayer: AudioOutput {
         // Made here, by the thread that sets the volume and the mute: after this it is only read.
         _ = engine.mainMixerNode
         renderNotifyTarget.player = self
-        attachRenderNotify(at: "made")
+        attachRenderNotify()
         // LemmePlay: the engine says so when its output has been configured anew (another
-        // number of channels, another rate), which the session does a moment after it is
-        // asked to, not at once. The engine stops for it and lets go of what was set up on
-        // its output unit; what follows is the app's to do.
+        // number of channels, another rate). The session does that a moment after it is
+        // asked to, not at once: for a player whose stream has another number of channels
+        // than the one before, about 150 ms after the engine started. The engine has stopped
+        // itself by then, and starting it again is the app's to do. Nothing did; what
+        // followed depended on how long the engine's build had taken.
         configurationObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
             self?.outputWasConfiguredAnew()
         }
@@ -292,8 +294,7 @@ public class AudioEnginePlayer: AudioOutput {
             guard self?.wantsToRun == true, !engine.isRunning else { return }
             do {
                 try engine.start()
-                self?.attachRenderNotify(at: "started")
-                self?.reportRenderNotify()
+                self?.attachRenderNotify()
             } catch {
                 KSLog(error)
             }
@@ -337,12 +338,12 @@ public class AudioEnginePlayer: AudioOutput {
         #endif
     }
 
-    // LemmePlay: the output unit the notify is on. The notify is what tells the player how
-    // far the sound has got, which is the clock the picture and the shown time go by. The
-    // engine's output unit is not the same one for the engine's life: built again for another
-    // number of output channels it can be another unit, which the notify put on the first
-    // one never hears from. So it is put on the unit the engine has each time the engine is
-    // built, and taken off the one before.
+    // LemmePlay: the notify is what tells the player how far the sound has got, which is the
+    // clock the picture and the shown time go by. It is put on the engine's output unit as
+    // the player is made, and again each time the engine has started and each time its
+    // output was configured anew: after the engine has stopped itself for that, the notify
+    // put on before is no longer called (seen on an Apple TV: sound, and a clock that stood).
+    // It is taken off first, so it is on once.
     private var notifiedUnit: AudioUnit?
     private var configurationObserver: NSObjectProtocol?
 
@@ -351,55 +352,31 @@ public class AudioEnginePlayer: AudioOutput {
     private func outputWasConfiguredAnew() {
         engineQueue.async { [weak self, engine] in
             guard let self else { return }
-            KSLog("[audio] the engine's output was configured anew: engine running \(engine.isRunning), wanted \(wantsToRun)")
-            attachRenderNotify(at: "configured anew")
+            attachRenderNotify()
             guard wantsToRun, !engine.isRunning else { return }
             do {
                 try engine.start()
-                attachRenderNotify(at: "started again")
+                attachRenderNotify()
             } catch {
                 KSLog(error)
             }
         }
     }
-    // LemmePlay, for finding out why the clock stands on the Apple TV: what the notify hears.
-    // To be taken out once that is known.
-    private var notifyCalls = 0, notifyAfterRender = 0, notifyWithFrame = 0, notifyClockSets = 0
-    private var notifyReported = false
-
-    private func attachRenderNotify(at stage: String) {
-        guard let audioUnit = engine.outputNode.audioUnit else {
-            KSLog("[audio] render notify when \(stage): the engine has no output unit")
-            return
-        }
+    private func attachRenderNotify() {
+        guard let audioUnit = engine.outputNode.audioUnit else { return }
         let target = Unmanaged.passUnretained(renderNotifyTarget).toOpaque()
-        var removed: OSStatus = 1
-        let isAnother = notifiedUnit.map { $0 != audioUnit } ?? false
         if let notifiedUnit {
-            removed = AudioUnitRemoveRenderNotify(notifiedUnit, Self.renderNotify, target)
+            AudioUnitRemoveRenderNotify(notifiedUnit, Self.renderNotify, target)
         }
-        let added = AudioUnitAddRenderNotify(audioUnit, Self.renderNotify, target)
+        AudioUnitAddRenderNotify(audioUnit, Self.renderNotify, target)
         notifiedUnit = audioUnit
-        KSLog("[audio] render notify when \(stage): put on with status \(added), taken off before with \(removed)\(isAnother ? ", another unit" : "")")
-    }
-
-    /// Once for a player, a few seconds after its engine first started.
-    private func reportRenderNotify() {
-        guard !notifyReported else { return }
-        notifyReported = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-            guard let self else { return }
-            KSLog("[audio] render notify after three seconds: heard \(notifyCalls), after a render \(notifyAfterRender), with a frame \(notifyWithFrame), clock set \(notifyClockSets), engine running \(engine.isRunning)")
-        }
     }
 
     private static let renderNotify: AURenderCallback = { refCon, ioActionFlags, inTimeStamp, _, _, _ in
         let target = Unmanaged<RenderNotifyTarget>.fromOpaque(refCon).takeUnretainedValue()
         guard let player = target.player else { return noErr }
-        player.notifyCalls &+= 1
         autoreleasepool {
             if ioActionFlags.pointee.contains(.unitRenderAction_PostRender) {
-                player.notifyAfterRender &+= 1
                 player.audioPlayerDidRenderSample(sampleTimestamp: inTimeStamp.pointee)
             }
         }
@@ -476,10 +453,8 @@ public class AudioEnginePlayer: AudioOutput {
 
     private func audioPlayerDidRenderSample(sampleTimestamp _: AudioTimeStamp) {
         if let currentRender {
-            notifyWithFrame &+= 1
             let currentPreparePosition = currentRender.timestamp + currentRender.duration * Int64(currentRenderReadOffset) / Int64(currentRender.numberOfSamples)
             if currentPreparePosition > 0 {
-                notifyClockSets &+= 1
                 var time = currentRender.timebase.cmtime(for: currentPreparePosition)
                 if outputLatency != 0 {
                     /// AVSampleBufferAudioRenderer不需要处理outputLatency。其他音频输出的都要处理。
