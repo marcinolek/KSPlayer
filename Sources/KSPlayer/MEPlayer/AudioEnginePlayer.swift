@@ -173,6 +173,14 @@ public class AudioEnginePlayer: AudioOutput {
     // dropped where it arrives.
     private var flushCount = 0
     private var flushes: Int { wishLock.lock(); defer { wishLock.unlock() }; return flushCount }
+    private func countAFlush() { wishLock.lock(); flushCount += 1; wishLock.unlock() }
+    // LemmePlay: the count at which the frame in hand was taken. The frame and how far it has
+    // been read are the engine's callback's alone: a flush only counts, from whatever thread,
+    // and the callback lets go of a frame taken before the count it finds. Cleared from the
+    // flushing thread instead, the frame went while the callback was copying from it, and
+    // what the callback then added to the place it had read to was added to nothing: the
+    // next, shorter frame was read from beyond its end.
+    private var currentRenderFlushes = 0
     // LemmePlay: the format the engine was last asked to be built for, for the main thread.
     // What the engine's callback goes by changes on the engine's queue, once the node of the
     // format before is quiet: changed at once, that node went on taking frames of the new
@@ -272,6 +280,8 @@ public class AudioEnginePlayer: AudioOutput {
             // Not when a pause was asked for while this ran.
             if isRunning, self?.wantsToRun == true {
                 try? engine.start()
+                // As after every start: the notify put on before may no longer be called.
+                self?.attachRenderNotify()
                 // 从多声道切换到2声道马上调用start会不生效。需要异步主线程才可以
                 DispatchQueue.main.async {
                     self?.startIfWanted()
@@ -311,10 +321,8 @@ public class AudioEnginePlayer: AudioOutput {
     }
 
     public func flush() {
-        wishLock.lock()
-        flushCount += 1
-        wishLock.unlock()
-        currentRender = nil
+        // The callback lets go of its frame when it finds the count changed: see above.
+        countAFlush()
         // LemmePlay: what the engine still holds goes too. Paused between two streams, it kept
         // the last moment of the one before, and the next one's start began with it: a
         // channel's sound for an instant under a film. A paused engine is stopped, which
@@ -328,8 +336,9 @@ public class AudioEnginePlayer: AudioOutput {
                 engine.prepare()
                 // The pause before this is made on this queue, after the line above this
                 // block: until it was, the engine could still fetch a frame of the stream
-                // that is gone and keep it. It is quiet now, and the frame goes.
-                self?.currentRender = nil
+                // that is gone and keep it. It is quiet now, and the frame goes: counted
+                // here, let go of by the callback when it next runs.
+                self?.countAFlush()
             }
         }
         #if !os(macOS)
@@ -403,24 +412,32 @@ public class AudioEnginePlayer: AudioOutput {
 //        _ = AudioUnitSetProperty(audioUnit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &inputCallbackStruct, UInt32(MemoryLayout<AURenderCallbackStruct>.size))
 //    }
 
-    private func audioPlayerShouldInputData(ioData: UnsafeMutableAudioBufferListPointer, numberOfFrames: UInt32) {
+    // Not private only so that it can be called without an engine running.
+    func audioPlayerShouldInputData(ioData: UnsafeMutableAudioBufferListPointer, numberOfFrames: UInt32) {
         var ioDataWriteOffset = 0
         var numberOfSamples = numberOfFrames
         while numberOfSamples > 0 {
+            let flushes = flushes
+            // A flush since the frame in hand was taken: it is the stream's that is gone.
+            if currentRender != nil, currentRenderFlushes != flushes {
+                currentRender = nil
+            }
             if currentRender == nil {
-                let flushes = flushes
                 let fetched = renderSource?.getAudioOutputRender()
-                // A flush while it was fetched: it is the stream's that is gone.
-                currentRender = flushes == self.flushes ? fetched : nil
+                // A flush while it was fetched: likewise.
+                let now = self.flushes
+                currentRender = flushes == now ? fetched : nil
+                currentRenderFlushes = now
             }
             guard let currentRender else {
                 break
             }
-            let residueLinesize = currentRender.numberOfSamples - currentRenderReadOffset
-            guard residueLinesize > 0 else {
+            // Never read from beyond a frame's end, whatever went before.
+            guard currentRender.numberOfSamples > currentRenderReadOffset else {
                 self.currentRender = nil
                 continue
             }
+            let residueLinesize = currentRender.numberOfSamples - currentRenderReadOffset
             if sourceNodeAudioFormat != currentRender.audioFormat {
                 runOnMainThread { [weak self] in
                     guard let self else {
@@ -428,7 +445,9 @@ public class AudioEnginePlayer: AudioOutput {
                     }
                     self.prepare(audioFormat: currentRender.audioFormat)
                 }
-                return
+                // Silence until the engine is built for it: left as they came, the buffers
+                // would play whatever was in them.
+                break
             }
             let framesToCopy = min(numberOfSamples, residueLinesize)
             let bytesToCopy = Int(framesToCopy * sampleSize)
@@ -452,7 +471,8 @@ public class AudioEnginePlayer: AudioOutput {
     }
 
     private func audioPlayerDidRenderSample(sampleTimestamp _: AudioTimeStamp) {
-        if let currentRender {
+        // Not a frame from before a flush: it would set the clock back to where the sound was.
+        if let currentRender, currentRenderFlushes == flushes {
             let currentPreparePosition = currentRender.timestamp + currentRender.duration * Int64(currentRenderReadOffset) / Int64(currentRender.numberOfSamples)
             if currentPreparePosition > 0 {
                 var time = currentRender.timebase.cmtime(for: currentPreparePosition)
