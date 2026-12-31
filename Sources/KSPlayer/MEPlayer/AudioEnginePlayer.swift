@@ -439,8 +439,12 @@ public class AudioEnginePlayer: AudioOutput {
             }
             let residueLinesize = currentRender.numberOfSamples - currentRenderReadOffset
             if sourceNodeAudioFormat != currentRender.audioFormat {
+                // LemmePlay: asked for by this frame, and made only while it is still the
+                // stream's: after a flush the frame is the stream's that is gone, and the
+                // engine built for it would have to be built again for the one that plays.
+                let taken = currentRenderFlushes
                 runOnMainThread { [weak self] in
-                    guard let self else {
+                    guard let self, self.flushes == taken else {
                         return
                     }
                     self.prepare(audioFormat: currentRender.audioFormat)
