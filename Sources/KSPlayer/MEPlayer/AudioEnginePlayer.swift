@@ -131,30 +131,41 @@ public class AudioEnginePlayer: AudioOutput {
         }
     }
 
+    // LemmePlay: the rate, the volume and the mute are kept here, and given to the engine's
+    // nodes on the engine's own queue. They were read from the nodes and written to them by
+    // whichever thread asked, which is the main one when a player is stopped, and a node
+    // answers only once it has the engine's lock. While the engine was stopping itself,
+    // its output having been configured anew, that lock was not given: the main thread stood
+    // in the stop and the app with it (seen on an Apple TV, for minutes, until it was ended).
+    // What is asked for is answered from here at once; the nodes follow when the engine can.
+    private var wishedRate: Float = 1
+    private var wishedVolume: Float = 1
+    private var wishedMute = false
+
     public var playbackRate: Float {
-        get {
-            timePitch.rate
-        }
+        get { wishLock.lock(); defer { wishLock.unlock() }; return wishedRate }
         set {
-            timePitch.rate = min(32, max(1 / 32, newValue))
+            let rate = min(32, max(1 / 32, newValue))
+            wishLock.lock(); wishedRate = rate; wishLock.unlock()
+            engineQueue.async { [timePitch] in timePitch.rate = rate }
         }
     }
 
     public var volume: Float {
-        get {
-            sourceNode?.volume ?? 1
-        }
+        get { wishLock.lock(); defer { wishLock.unlock() }; return wishedVolume }
         set {
-            sourceNode?.volume = newValue
+            wishLock.lock(); wishedVolume = newValue; wishLock.unlock()
+            // The node there is now; one made later is given the volume as it is attached.
+            let node = sourceNode
+            engineQueue.async { node?.volume = newValue }
         }
     }
 
     public var isMuted: Bool {
-        get {
-            engine.mainMixerNode.outputVolume == 0.0
-        }
+        get { wishLock.lock(); defer { wishLock.unlock() }; return wishedMute }
         set {
-            engine.mainMixerNode.outputVolume = newValue ? 0.0 : 1.0
+            wishLock.lock(); wishedMute = newValue; wishLock.unlock()
+            engineQueue.async { [engine] in engine.mainMixerNode.outputVolume = newValue ? 0.0 : 1.0 }
         }
     }
 
@@ -261,29 +272,34 @@ public class AudioEnginePlayer: AudioOutput {
         self.sourceNode = sourceNode
         KSLog("[audio] new sourceNode inputFormat: \(sourceNode.inputFormat(forBus: 0))")
         let sampleSize = audioFormat.sampleSize
-        var nodes: [AVAudioNode] = [sourceNode]
-        nodes.append(contentsOf: audioNodes())
-        if audioFormat.channelCount > 2 {
-            nodes.append(engine.outputNode)
-        }
         engineQueue.async { [weak self, engine] in
+            guard let self else { return }
+            // LemmePlay: the engine's own nodes are asked for here, not by the thread that
+            // prepares: they too answer only with the engine's lock.
+            var nodes: [AVAudioNode] = [sourceNode]
+            nodes.append(contentsOf: audioNodes())
+            if audioFormat.channelCount > 2 {
+                nodes.append(engine.outputNode)
+            }
             let isRunning = engine.isRunning
             engine.stop()
             engine.reset()
             // The node before is quiet: from here on the callback is the new node's.
-            self?.sourceNodeAudioFormat = audioFormat
-            self?.sampleSize = sampleSize
+            sourceNodeAudioFormat = audioFormat
+            self.sampleSize = sampleSize
+            // The volume asked for, which a new node doesn't have by itself.
+            sourceNode.volume = volume
             engine.attach(sourceNode)
             // 一定要传入format，这样多音轨音响才不会有问题。
             engine.connect(nodes: nodes, format: audioFormat)
             engine.prepare()
             // Not when a pause was asked for while this ran.
-            if isRunning, self?.wantsToRun == true {
+            if isRunning, wantsToRun {
                 try? engine.start()
                 // As after every start: the notify put on before may no longer be called.
-                self?.attachRenderNotify()
+                attachRenderNotify()
                 // 从多声道切换到2声道马上调用start会不生效。需要异步主线程才可以
-                DispatchQueue.main.async {
+                DispatchQueue.main.async { [weak self] in
                     self?.startIfWanted()
                 }
             }
