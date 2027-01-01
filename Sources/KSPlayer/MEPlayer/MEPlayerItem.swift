@@ -459,9 +459,11 @@ extension MEPlayerItem {
         if state == .opened {
             if options.startPlayTime > 0 {
                 let timestamp = startTime + CMTime(seconds: options.startPlayTime)
-                let flags = seekByBytes ? AVSEEK_FLAG_BYTE : 0
+                // LemmePlay: by time, in every container. This was sought by bytes where a
+                // later seek is (MPEG-TS, MPEG-PS), with the time itself given as the byte
+                // to go to: a stream opened at a place started somewhere else, or at its end.
                 let seekStartTime = CACurrentMediaTime()
-                let result = avformat_seek_file(formatCtx, -1, Int64.min, timestamp.value, Int64.max, flags)
+                let result = avformat_seek_file(formatCtx, -1, Int64.min, timestamp.value, Int64.max, 0)
                 audioClock.time = timestamp
                 videoClock.time = timestamp
                 KSLog("start PlayTime: \(timestamp.seconds) spend Time: \(CACurrentMediaTime() - seekStartTime)")

@@ -138,6 +138,9 @@ public class AudioEnginePlayer: AudioOutput {
     // its output having been configured anew, that lock was not given: the main thread stood
     // in the stop and the app with it (seen on an Apple TV, for minutes, until it was ended).
     // What is asked for is answered from here at once; the nodes follow when the engine can.
+    // A node is given what is wished for when its turn on the queue comes, not what was
+    // wished for when the turn was asked: two askings from two threads can reach the queue
+    // in the other order than their values were written, and the node would keep the older.
     private var wishedRate: Float = 1
     private var wishedVolume: Float = 1
     private var wishedMute = false
@@ -147,7 +150,10 @@ public class AudioEnginePlayer: AudioOutput {
         set {
             let rate = min(32, max(1 / 32, newValue))
             wishLock.lock(); wishedRate = rate; wishLock.unlock()
-            engineQueue.async { [timePitch] in timePitch.rate = rate }
+            engineQueue.async { [weak self] in
+                guard let self else { return }
+                self.timePitch.rate = self.playbackRate
+            }
         }
     }
 
@@ -157,7 +163,10 @@ public class AudioEnginePlayer: AudioOutput {
             wishLock.lock(); wishedVolume = newValue; wishLock.unlock()
             // The node there is now; one made later is given the volume as it is attached.
             let node = sourceNode
-            engineQueue.async { node?.volume = newValue }
+            engineQueue.async { [weak self] in
+                guard let self else { return }
+                node?.volume = self.volume
+            }
         }
     }
 
@@ -165,7 +174,10 @@ public class AudioEnginePlayer: AudioOutput {
         get { wishLock.lock(); defer { wishLock.unlock() }; return wishedMute }
         set {
             wishLock.lock(); wishedMute = newValue; wishLock.unlock()
-            engineQueue.async { [engine] in engine.mainMixerNode.outputVolume = newValue ? 0.0 : 1.0 }
+            engineQueue.async { [weak self] in
+                guard let self else { return }
+                self.engine.mainMixerNode.outputVolume = self.isMuted ? 0.0 : 1.0
+            }
         }
     }
 

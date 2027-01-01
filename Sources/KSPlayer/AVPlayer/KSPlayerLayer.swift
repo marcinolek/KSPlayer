@@ -265,6 +265,14 @@ open class KSPlayerLayer: NSObject {
         }
     }
 
+    /// LemmePlay: the address the layer has is opened anew, with other options. The layer
+    /// keeps them as its own: what it reads of a stream's options, and what it would make
+    /// another player with, is this stream's and not the one's before it.
+    public func replace(url: URL, options: KSOptions) {
+        self.options = options
+        player.replace(url: url, options: options)
+    }
+
     public func set(urls: [URL], options: KSOptions) {
         self.options = options
         self.urls.removeAll()
